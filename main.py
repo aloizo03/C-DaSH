@@ -21,7 +21,7 @@ import pandas as pd
 import matplotlib.pyplot as plt
 from tqdm import tqdm
 
-from transformers import pipeline, AutoModel, AutoImageProcessor
+from transformers import pipeline
 from transformers import logging
 import warnings
 warnings.filterwarnings("ignore", category=UserWarning)
@@ -238,6 +238,12 @@ class Data_Shapley_Dataset:
 
         return df
     
+    def calculate_num_of_classes(self, df, class_label="class"):
+        class_labels = df.loc[:, df.columns.str.startswith(class_label)]
+        class_unique = class_labels.drop_duplicates()[class_label].tolist()
+        self.num_of_classes = len(class_unique)
+
+
     def labels_to_idx(self, df, class_label="class"):
         class_labels = df.loc[:, df.columns.str.startswith(class_label)]
         
@@ -253,6 +259,7 @@ class Data_Shapley_Dataset:
                 df_img_info = pd.read_csv(self.datasets_path, index_col=False)
                 df_img_info = self.update_img_fullpath(df=df_img_info)
                 file_name = self.datasets_path.split('/')[-1].split('.')[0].upper()
+                self.calculate_num_of_classes(df=df_img_info)
                 if convert_labels:
                     self.labels_to_idx(df=df_img_info)
                     df_img_info['class'] = df_img_info['class'].map(self.label_to_idx)
@@ -289,6 +296,7 @@ class Data_Shapley_Dataset:
                 X_embds_ret=None
                 for file in files:
                     df_file = pd.read_csv(file, index_col=False)
+                    self.calculate_num_of_classes(df=df_file)
                     file_name = file.split('/')[-1].split('.')[0].upper()
                     X_embds_ret=None
                     df_file = df_file.fillna(-99)
@@ -505,7 +513,7 @@ class Data_Shapley_Dataset:
     
     def execute_per_dataset(self, split_data=False, chunk_size=200, k=50, split_by='random', use_hilbert_kernel=False, method_name='C-DaSh', err=0.9,th=0.5, smart_selection=True, show_subsets=False, use_img=False, use_perm=True, ret_embeds=False, convert_label=False):
         if split_data:
-            data, X_embed = self.split_data(chunk_size=chunk_size, split_by=split_by, save_it=True, use_img=use_img, convert_label=convert_label)
+            data, X_embed = self.split_data(chunk_size=chunk_size, split_by=split_by, save_it=True, use_img=use_img, convert_labels=convert_label)
             out_avg = {}
             out_shapley_values = {}
             selected_subsets = []
@@ -561,15 +569,17 @@ class Data_Shapley_Dataset:
                     flag = False
 
             while metrics[idx] < th and flag:
-                new_subset = list(set(random.sample(range(idx+2), random.randint(0, idx+priority_counter))))
+
+                new_subset = list(set(random.sample(range(idx+2), random.randint(0, idx+2))))
                 while len(new_subset) == 0:
-                    new_subset = list(set(random.sample(range(idx+2), random.randint(0, idx+priority_counter))))
+                    new_subset = list(set(random.sample(range(idx+2), random.randint(0, idx+2))))
 
                 for j, chunk_id in enumerate(new_subset):
                     while data_count[data_dict_keys_lst[chunk_id]] > allowed_perc:
                         new_subset[j] = random.randint(0, idx+priority_counter)
-                        chunkd_id = new_subset[j]
-                
+                        chunk_id = new_subset[j]
+
+                new_subset = set(new_subset)
                 subsets[idx] = new_subset
                 X = [data_['X'] for j, data_ in enumerate(list(data_dict.values())) if j in new_subset]
                 y = [data_['Y'] for j, data_ in enumerate(list(data_dict.values())) if j in new_subset]
@@ -612,10 +622,12 @@ class Data_Shapley_Dataset:
                 if data_count[data_dict_keys_lst[chunk_id]] > allowed_perc:
                     data_flags[data_dict_keys_lst[chunk_id]] = False
                     priority_counter += 1
+                    if priority_counter >= len(data_count):
+                        priority_counter = len(data_count) - 1
             
         return subsets, metrics
     
-
+    
     def chunked_Data_Shapley(self, data_dict=None, df_dict=None, err=0.9, total_subset=50, use_gradient=False, lr=0.001, chunk_size=None, th=0.6, smart_selection=True, val_frac=0.1, show_subsets=False, use_img=False, use_hilbert_kernel=False, use_perm=True, SR=0.1, X_embeds=None):
         sr_shapley = True
         
@@ -751,7 +763,7 @@ class Data_Shapley_Dataset:
                 for i, index in enumerate(model.history['idxs']):
                     metrics[index] = model.history['metrics'][i]                
             
-            # Check the performance of each subset
+            # Check the performance of each subset and apply optimised subset selection
             if smart_selection:
                 subsets, metrics = self.subset_selection(data_dict=data_dict, data_X=data_X, data_y=data_y, subsets=subsets, lr=lr, total_subset=total_subset, th=th,  metrics=metrics, show_subsets=show_subsets, use_img=use_img, val_frac=val_frac)
 
@@ -775,7 +787,9 @@ class Data_Shapley_Dataset:
             for i in tqdm(range(n)):
                 for j, subset in enumerate(subsets):
                     if i in subset or len(subset) == 0:
+                        # If subset length equal with zero or i in subset we continue to the next one
                         continue
+                    # Find the score for the subset with chunk with index i
                     subset_with_i = subset | {i}
                     X = [data_['X'] for k, data_ in enumerate(list(data_dict.values())) if k in subset_with_i]
                     y = [data_['Y'] for k, data_ in enumerate(list(data_dict.values())) if k in subset_with_i]
@@ -786,32 +800,30 @@ class Data_Shapley_Dataset:
                         X = np.concatenate(X, axis=0)
                         y = np.concatenate(y, axis=0)
                     if use_gradient:
-
                         model.fit(X=X, y=y, X_val=None, y_val=None, data_dict=None, batch_size=1, epochs=1, metric=self.metric)
                         perf_with_i = model.history['metrics'][-1]
                     else:
                         perf_with_i = self.get_score(X=X_, y=y_, use_img=use_img, use_NN=False, lr=lr, max_epochs=100, batch_size=1, val_frac=0.1)
 
+                    # For each data tuple find the Shapley value among all the available subsets
                     weight = self.C / (n * (len(subset) + 1))
                     value = weight * (perf_with_i - metrics[j])
                     marginal_contrib[i, j] = value
-                    # total_contribution += value
-                    
-                # mems_ds[i] = total_contribution
+            
             if itter_count == 0:
                 mems_ds = marginal_contrib
             else:
                 mems_ds = np.concatenate([mems_ds, marginal_contrib]) 
-                print(mems_ds.shape)
             
-            print(calculate_error(mems_ds))
+            print(f'Trancation error at iteration {itter_count} : {calculate_error(mems_ds)}')
             if calculate_error(mems_ds) < err:
                 break
             itter_count += 1
 
-        print(calculate_error(mems_ds))
+        print(f'Final Trancation error : {calculate_error(mems_ds)}')
         Shap_values_dict = {key: np.mean(mems_ds[i]) for i, key in enumerate(data_dict.keys())}
         self.values_ds_c_Dash_run = Shap_values_dict
+        
         if show_subsets:
             return Shap_values_dict, subset_names
         else:
@@ -870,7 +882,6 @@ class Data_Shapley_Dataset:
                 vals_tmc = np.mean(mem_tmc, 0)
         Shap_values_dict = {key: np.mean(mem_tmc[i]) for i, key in enumerate(data_dict.keys())}
         self.values_ds_tmc_run = Shap_values_dict
-        print(calculate_error(mem_tmc))
         return Shap_values_dict
         
     def g_shapley(self, err, Itter=100, lr=0.001, use_img=False):

@@ -21,7 +21,7 @@ def get_metric(metric, y_pred, y, clf=None, X=None):
         return accuracy_score(y, y_pred)
     elif metric.lower() == 'f1-score':
         if len(set(y)) > 2:
-            return f1_score(y_true=y, y_pred=y_pred, average='macro') ### TODO: Check diferences between macro and micro
+            return f1_score(y_true=y, y_pred=y_pred, average='macro')
         else:
             return f1_score(y_true=y, y_pred=y_pred, average='binary')
     elif metric.lower() == 'auc':

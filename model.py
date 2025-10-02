@@ -36,7 +36,7 @@ class NN_model(nn.Module):
         self.num_classes = num_of_classes
 
         if device is None:
-            self.device = torch.device("cuda:1" if torch.cuda.is_available() else "cpu")
+            self.device = torch.device("cuda:2" if torch.cuda.is_available() else "cpu")
         else:
             self.device = device
 
@@ -130,8 +130,6 @@ class NN_model(nn.Module):
                 else:
                     X_train_lst, y_train_lst, X_val_lst, y_val_lst = X, y, X_val, y_val
             else:
-                print(X_val is None and self.val_fraction * len(X) > 2 and use_val)
-                print(self.val_fraction * len(X))
                 if X_val is None and self.val_fraction * len(X) > 2 and use_val:
                     if isinstance(X, pd.DataFrame) and isinstance(y, pd.DataFrame):
                         
@@ -181,10 +179,13 @@ class NN_model(nn.Module):
                 nn.init.kaiming_uniform_(linear.weight, a=np.sqrt(5))
             self.layers_.add_module(f'linear_{i + 1}', linear)
             self.layers_.add_module(f'activation_{i + 1}', nn.ReLU())
-        if self.problem == 'classification':
-            out_layer = nn.Linear(hidden_dim, self.num_classes, bias=bias, device=self.device, dtype=torch.float)
-        elif self.problem == 'regression':
-            out_layer = nn.Linear(hidden_dim, 1, bias=bias, device=self.device, dtype=torch.float)
+
+        out_layer = nn.Linear(hidden_dim, 1 if self.problem == 'regression' else self.num_classes, bias=bias, dtype=torch.float, device=self.device)
+
+        # if self.problem == 'classification':
+        #     out_layer = nn.Linear(hidden_dim, self.num_classes, bias=bias, device=self.device, dtype=torch.float)
+        # elif self.problem == 'regression':
+        #     out_layer = nn.Linear(hidden_dim, 1, bias=bias, device=self.device, dtype=torch.float)
 
         if init_:
                 nn.init.kaiming_uniform_(out_layer.weight, a=np.sqrt(5))
@@ -201,7 +202,6 @@ class NN_model(nn.Module):
         stop_counter = 0
         best_performance = -np.inf if self.metric in ['accuracy', 'auc', 'f1'] else np.inf
 
-        # print(self.parameters())
         optimiser = torch.optim.SGD(self.parameters(), lr=self.lr) if self.optimizer.lower() == 'sgd' else torch.optim.Adam(self.parameters(), lr=self.lr)
 
         if self.normalize:
@@ -276,12 +276,36 @@ class NN_model(nn.Module):
             if data_dict is None:
                 idxs = np.random.permutation(len(X))
                 if isinstance(X_val, np.ndarray) or isinstance(X_val, pd.DataFrame):
-                    batches = [(idxs[k*batch_size : (k+1)*batch_size], X[k], y[k], X_val, y_val) for k in range(int(np.ceil(len(idxs)/batch_size)))]
+                    if isinstance(X, np.ndarray) and isinstance(y, np.ndarray):
+                        batches = [(idxs[k*batch_size : (k+1)*batch_size], X[k], y[k],  X_val, y_val) for k in range(int(np.ceil(len(idxs)/batch_size)))]
+                    elif isinstance(X, pd.DataFrame) and isinstance(y, pd.DataFrame):
+                        batches = [(idxs[k*batch_size : (k+1)*batch_size], X.iloc[k], y.iloc[k],  X_val, y_val) for k in range(int(np.ceil(len(idxs)/batch_size)))]
+                    elif isinstance(X, pd.DataFrame) and isinstance(y, np.ndarray):
+                        batches = [(idxs[k*batch_size : (k+1)*batch_size], X.iloc[k], y[k],  X_val, y_val) for k in range(int(np.ceil(len(idxs)/batch_size)))]
+                    elif isinstance(X, np.ndarray) and isinstance(y, pd.DataFrame):
+                        batches = [(idxs[k*batch_size : (k+1)*batch_size], X[k], y.iloc[k],  X_val, y_val) for k in range(int(np.ceil(len(idxs)/batch_size)))]                  
+                    elif isinstance(X, list) and isinstance(y, list):
+                        batches = [(idxs[k*batch_size : (k+1)*batch_size], X[k], y[k], X_val, y_val) for k in range(int(np.ceil(len(idxs)/batch_size)))]
                 elif isinstance(X_val, list) and isinstance(y_val, list):
-                    batches = [(idxs[k*batch_size : (k+1)*batch_size], X[k], y[k], X_val[k], y_val[k]) for k in range(int(np.ceil(len(idxs)/batch_size)))]
-                elif use_val is not True:
-                    if isinstance(X, np.ndarray) or isinstance(X, pd.DataFrame):
+                    if isinstance(X, np.ndarray) and isinstance(y, np.ndarray):
+                        batches = [(idxs[k*batch_size : (k+1)*batch_size], X[k], y[k],  X_val, y_val) for k in range(int(np.ceil(len(idxs)/batch_size)))]
+                    elif isinstance(X, pd.DataFrame) and isinstance(y, pd.DataFrame):
+                        batches = [(idxs[k*batch_size : (k+1)*batch_size], X.iloc[k], y.iloc[k],  X_val, y_val) for k in range(int(np.ceil(len(idxs)/batch_size)))]
+                    elif isinstance(X, pd.DataFrame) and isinstance(y, np.ndarray):
+                        batches = [(idxs[k*batch_size : (k+1)*batch_size], X.iloc[k], y[k],  X_val, y_val) for k in range(int(np.ceil(len(idxs)/batch_size)))]
+                    elif isinstance(X, np.ndarray) and isinstance(y, pd.DataFrame):
+                        batches = [(idxs[k*batch_size : (k+1)*batch_size], X[k], y.iloc[k],  X_val, y_val) for k in range(int(np.ceil(len(idxs)/batch_size)))]                  
+                    elif isinstance(X, list) and isinstance(y, list):
+                        batches = [(idxs[k*batch_size : (k+1)*batch_size], X[k], y[k], X_val[k], y_val[k]) for k in range(int(np.ceil(len(idxs)/batch_size)))]
+                else:
+                    if isinstance(X, np.ndarray) and isinstance(y, np.ndarray):
                         batches = [(idxs[k*batch_size : (k+1)*batch_size], X[k], y[k], None, None) for k in range(int(np.ceil(len(idxs)/batch_size)))]
+                    elif isinstance(X, pd.DataFrame) and isinstance(y, pd.DataFrame):
+                        batches = [(idxs[k*batch_size : (k+1)*batch_size], X.iloc[k], y.iloc[k], None, None) for k in range(int(np.ceil(len(idxs)/batch_size)))]
+                    elif isinstance(X, pd.DataFrame) and isinstance(y, np.ndarray):
+                        batches = [(idxs[k*batch_size : (k+1)*batch_size], X.iloc[k], y[k], None, None) for k in range(int(np.ceil(len(idxs)/batch_size)))]
+                    elif isinstance(X, np.ndarray) and isinstance(y, pd.DataFrame):
+                        batches = [(idxs[k*batch_size : (k+1)*batch_size], X[k], y.iloc[k], None, None) for k in range(int(np.ceil(len(idxs)/batch_size)))]                  
                     elif isinstance(X, list) and isinstance(y, list):
                         batches = [(idxs[k*batch_size : (k+1)*batch_size], X[k], y[k], None, None) for k in range(int(np.ceil(len(idxs)/batch_size)))]
             else:
@@ -312,9 +336,17 @@ class NN_model(nn.Module):
             optimiser.zero_grad()
             y_pred = self.predict(X_batch)
             if self.problem == "classification":
-
-                y_batch = y_batch.long()
-                loss = loss_fn(y_pred, y_batch)
+                if self.use_img:
+                    y_batch = y_batch.long()
+                    loss = loss_fn(y_pred, y_batch)
+                else:
+                    if len(y_pred.shape) == 2:
+                        y_pred_max = torch.argmax(y_pred ,axis=1).type(torch.float)
+                    else:
+                        y_pred_max = torch.argmax(y_pred.reshape(1, -1), axis=1).type(torch.float)
+                    loss = loss_fn(y_pred_max, y_batch)
+                    if self.problem == "classification":
+                        loss.requires_grad = True
             else:
                 y_batch = y_batch.reshape(-1, 1)
                 loss = loss_fn(y_pred, y_batch)
