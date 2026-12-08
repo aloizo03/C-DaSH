@@ -1,0 +1,8 @@
+numpy
+pandas
+scikit-learn
+torch
+tqdm
+hilbertcurve      # Hilbert-curve ordering of the chunks (use_hilbert_kernel=True)
+opencv-python     # image datasets
+transformers      # ViT embeddings for image datasets split by 'cluster'/'tree' or Hilbert ordering

@@ -1,56 +1,68 @@
-import matplotlib
+"""C-DaSh: Chunked Data Shapley.
 
-matplotlib.use('Agg')
-import numpy as np
+Implementation of "Chunked Data Shapley: A Scalable Dataset Quality Assessment for Machine Learning"
+(A. Loizou and D. Tsoumakos, CIKM 2025, https://doi.org/10.1145/3746252.3761305), together with the baselines
+used in the paper (TMC-Shapley, G-Shapley) and exact / Monte-Carlo Data Shapley computed over chunks.
+"""
+import argparse
+import glob
+import itertools
+import math
 import os
-import cv2
-
-from datetime import datetime
 import random
-from hilbertcurve.hilbertcurve import HilbertCurve
-from sklearn.utils import shuffle
+import warnings
+from datetime import datetime
 
-
-from sklearn.decomposition import PCA
-from sklearn.cluster import KMeans
-from sklearn.neighbors import KDTree
-from sklearn.metrics import pairwise_distances_argmin_min
-
+import pickle as pkl
+import numpy as np
 import pandas as pd
-
-import matplotlib.pyplot as plt
+import torch
+from sklearn.cluster import KMeans
+from sklearn.decomposition import PCA
+from sklearn.neighbors import KDTree
+from sklearn.utils import shuffle
 from tqdm import tqdm
 
-from transformers import pipeline
-from transformers import logging
-import warnings
-warnings.filterwarnings("ignore", category=UserWarning)
+from model import infer_num_classes
+from utils import concat_parts, get_metric, is_lower_better, to_numpy
+from utils_dataShapley import TORCH_MODEL_TYPES, calculate_error, create_model, scale_to_grid
 
-logging.set_verbosity_warning()
+warnings.filterwarnings('ignore', category=UserWarning)
 
-import itertools
-import glob
-import _pickle as pkl
 
-from utils_dataShapley import create_model, calculate_error, scale_to_grid
-from utils import get_metric, transform_to_torch
+def _take(arr, idx):
+    """Row selection that works for DataFrames and numpy arrays."""
+    if isinstance(arr, (pd.DataFrame, pd.Series)):
+        return arr.iloc[idx]
+    return arr[idx]
+
+
+def _name(path):
+    return os.path.splitext(os.path.basename(path))[0].upper()
+
+
+def _read_image(path):
+    import cv2
+    img = cv2.imread(path)
+    if img is None:
+        raise FileNotFoundError(f'Could not read image {path}')
+    return img
+
 
 class Data_Shapley_Dataset:
 
-    def __init__(self, datasets_path, outpath, metric='Accuracy', problem='classification', model_type='logistic', C=1, hidden_layers=[32, 32], num_of_classes=None):
+    def __init__(self, datasets_path, outpath, metric='Accuracy', problem='classification', model_type='MLP_Class',
+                 C=1, hidden_layers=[32, 32], num_of_classes=None, class_label='class', seed=None):
         self.datasets_path = datasets_path
+        self.outpath = outpath
         self.metric = metric
         self.problem = problem
         self.model_type = model_type
         self.C = C
-        self.outpath = outpath
+        self.class_label = class_label
         self.num_of_classes = num_of_classes
-        self.hidden_layers = hidden_layers
-        if self.model_type == 'logistic':
-            
-            self.hidden_layers = 0
-    
-        self.model = create_model(self.model_type, problem=self.problem, max_epochs=1, batch_size=1,  lr=0.0001, val_frac=0.1, hidden_layer_size=self.hidden_layers, num_classes=self.num_of_classes)
+        self.hidden_layers = 0 if model_type == 'logistic' else hidden_layers
+        self.model = None
         self.values_ds_c_Dash_run = None
         self.values_ds_tmc_run = None
         self.values_g_shapley_run = None
@@ -59,900 +71,750 @@ class Data_Shapley_Dataset:
         self.vanilia_ds = None
         self.datasets_filenames = {}
         self.label_to_idx = {}
+        self.idx_to_label = {}
+        if outpath:
+            os.makedirs(outpath, exist_ok=True)
+        if seed is not None:
+            random.seed(seed)
+            np.random.seed(seed)
+            torch.manual_seed(seed)
 
-    def read_data(self, class_label="class"):
-        
-        if os.path.exists(self.datasets_path):
-            train_files = glob.glob(self.datasets_path + "/*.csv")
-            datasets_train_df = {file_.split('/')[-1].split('.')[0].upper(): {'X': None, 'Y': None} for file_ in
-                                 train_files}
-            self.datasets_filenames = {file_.split('/')[-1].split('.')[0].upper(): file_ for file_ in train_files}
-            for file_ in train_files:
-                df = pd.read_csv(file_, index_col=False)
-                file_name = file_.split('/')[-1].split('.')[0].upper()
-                df = df.fillna(-99)
-                class_labels = df.loc[:, df.columns.str.startswith(class_label)]
-                row_tuples = df.drop(columns=list(class_labels.columns))
-                datasets_train_df[file_name]['X'] = row_tuples
-                datasets_train_df[file_name]['Y'] = class_labels
-            return datasets_train_df
+    def _is_torch(self):
+        return self.model_type in TORCH_MODEL_TYPES
+
+    def _gain(self, perf_with, perf_without):
+        """Improvement brought by adding data (positive = the data helps), for both score and error metrics."""
+        if is_lower_better(self.metric):
+            return perf_without - perf_with
+        return perf_with - perf_without
+
+    def _is_better(self, a, b):
+        return a < b if is_lower_better(self.metric) else a > b
+
+    def _meets_threshold(self, value, th):
+        return value <= th if is_lower_better(self.metric) else value >= th
+
+    def _new_model(self, lr=0.001, use_img=False, use_NN=True, max_epochs=1, batch_size=1, val_frac=0.1):
+        return create_model(model_type=self.model_type, problem=self.problem, max_epochs=max_epochs,
+                            batch_size=batch_size, lr=lr, val_frac=val_frac, hidden_layer_size=self.hidden_layers,
+                            use_img=use_img, use_NN=use_NN, num_classes=self.num_of_classes)
+
+    def _label_columns(self, df, class_label=None):
+        class_label = class_label or self.class_label
+        if class_label in df.columns:
+            return [class_label]
+        cols = [c for c in df.columns if str(c).startswith(class_label)]
+        if not cols:
+            raise KeyError(f'No label column starting with {class_label!r} in {list(df.columns)}')
+        return cols
+
+    def _set_num_classes(self, y_all):
+        if self.problem == 'classification' and self.num_of_classes is None:
+            self.num_of_classes = infer_num_classes(y_all)
+
+    def _csv_files(self):
+        if not os.path.isdir(self.datasets_path):
+            raise FileNotFoundError(f'Directory {self.datasets_path} does not exist')
+        files = sorted(glob.glob(os.path.join(self.datasets_path, '*.csv')))
+        if not files:
+            raise FileNotFoundError(f'No .csv files in {self.datasets_path}')
+        return files
+
+    @staticmethod
+    def _split_train_val(data_dict, val_frac=0.1, seed=None):
+        """Hold out a fixed ``val_frac`` of every chunk. The union of the held-out parts is the validation set
+        on which the performance metric M is measured, so all utilities of a run are comparable."""
+        rng = np.random.RandomState(seed)
+        train, val_X, val_y = {}, [], []
+        for key, data_ in data_dict.items():
+            m = len(data_['X'])
+            n_val = min(int(round(m * val_frac)), m - 1) if m > 1 else 0
+            perm = rng.permutation(m)
+            val_idx, train_idx = perm[:n_val], perm[n_val:]
+            train[key] = {'X': _take(data_['X'], train_idx), 'Y': _take(data_['Y'], train_idx)}
+            if n_val > 0:
+                val_X.append(_take(data_['X'], val_idx))
+                val_y.append(_take(data_['Y'], val_idx))
+        if not val_X:   # val_frac == 0 or tiny chunks: evaluate on the training data itself
+            val_X = [d['X'] for d in data_dict.values()]
+            val_y = [d['Y'] for d in data_dict.values()]
+        return train, concat_parts(val_X), concat_parts(val_y)
+
+    @staticmethod
+    def _union(train, keys, ids):
+        X = concat_parts([train[keys[i]]['X'] for i in sorted(ids)])
+        y = concat_parts([train[keys[i]]['Y'] for i in sorted(ids)])
+        return X, y
+
+    def _empty_score(self, y_train, y_val):
+        """Performance of the model trained on the empty set: majority class (classification) / mean (regression)."""
+        y_train = to_numpy(y_train).ravel()
+        y_val = to_numpy(y_val).ravel()
+        if self.problem == 'classification':
+            values, counts = np.unique(y_train, return_counts=True)
+            pred = np.full(len(y_val), values[np.argmax(counts)])
         else:
-            AssertionError('Error')
+            pred = np.full(len(y_val), float(np.mean(y_train.astype(np.float64))))
+        return get_metric(metric=self.metric, y_pred=pred, y=y_val)
 
-    def read_img_data(self, class_label="class"):
-        if os.path.exists(self.datasets_path):
-            train_files = glob.glob(self.datasets_path + "/*.csv")
-            datasets_train_dict = {file_.split('/')[-1].split('.')[0].upper(): {'X': None, 'Y': None} for file_ in
-                                 train_files}
-            self.datasets_filenames = {file_.split('/')[-1].split('.')[0].upper(): file_ for file_ in train_files}
+    def read_data(self, class_label=None):
+        """Read a directory where every .csv file is one chunk."""
+        datasets_train_df = {}
+        for file_ in self._csv_files():
+            df = pd.read_csv(file_, index_col=False).fillna(-99)
+            label_cols = self._label_columns(df, class_label)
+            name = _name(file_)
+            datasets_train_df[name] = {'X': df.drop(columns=label_cols), 'Y': df[label_cols]}
+            self.datasets_filenames[name] = file_
+        self._set_num_classes(pd.concat([d['Y'] for d in datasets_train_df.values()], axis=0))
+        return datasets_train_df
 
-            for file_ in train_files:
-                df = pd.read_csv(file_, index_col=False)
-                file_name = file_.split('/')[-1].split('.')[0].upper()
-                class_labels = df.loc[:, df.columns.str.startswith(class_label)]
-                X_lst = []
-                # (195, 32, 32, 3)
-                for idx, row in df.iterrows():
-                    X_lst.append(cv2.imread(row['file_path']))
-                x_np = np.asarray(X_lst)
-                datasets_train_dict[file_name]['X'] = x_np
-                datasets_train_dict[file_name]['Y'] = class_labels
-            return datasets_train_dict
-        else:
-            AssertionError(f'Filepath {self.datasets_path} did not exists!!')
+    def read_img_data(self, class_label=None):
+        """Read a directory where every .csv file is one chunk of images (columns ``file_path`` and the label)."""
+        datasets_train_dict = {}
+        for file_ in self._csv_files():
+            df = pd.read_csv(file_, index_col=False)
+            label_cols = self._label_columns(df, class_label)
+            name = _name(file_)
+            datasets_train_dict[name] = {'X': np.asarray([_read_image(p) for p in df['file_path']]),
+                                         'Y': df[label_cols]}
+            self.datasets_filenames[name] = file_
+        self._set_num_classes(pd.concat([d['Y'] for d in datasets_train_dict.values()], axis=0))
+        return datasets_train_dict
 
-    def prepare_chunks(self, df_dict, class_label="class", use_img=False):
-        out_dict = {data_name.split('/')[-1].split('.')[0].upper(): {'X': None, 'Y': None} for data_name, _ in df_dict.items()}
-        
+    def prepare_chunks(self, df_dict, class_label=None, use_img=False):
+        out_dict = {}
         for data_name, df in df_dict.items():
-            data_name = data_name.split('/')[-1].split('.')[0].upper()
-            class_labels = df.loc[:, df.columns.str.startswith(class_label)]
+            label_cols = self._label_columns(df, class_label)
             if use_img:
-                X_lst = []
-                for idx, row in df.iterrows():
-                    X_lst.append(cv2.imread(row['file_path']))
-                x_np = np.asarray(X_lst)
-                out_dict[data_name]['X'] = x_np
+                X = np.asarray([_read_image(p) for p in df['file_path']])
             else:
-                row_tuples = df.drop(columns=list(class_labels.columns))
-                out_dict[data_name]['X'] = row_tuples
-            out_dict[data_name]['Y'] = class_labels
-
+                X = df.drop(columns=label_cols)
+            out_dict[_name(data_name)] = {'X': X, 'Y': df[label_cols]}
         return out_dict
 
     def save_data_chunks(self, file_dict, filename):
         out_path_dir = os.path.join(self.outpath, filename)
         self.datasets_path = out_path_dir
-        if not os.path.exists(out_path_dir):
-            print(f'Create new directory {out_path_dir}')
-            os.mkdir(out_path_dir)
-        dataset_filenames = []
+        os.makedirs(out_path_dir, exist_ok=True)
         for file_name, df_ in file_dict.items():
-            df_.to_csv(os.path.join(out_path_dir, file_name), index=False)
-            dataset_filenames.append(os.path.join(out_path_dir, file_name))
-            self.datasets_filenames[file_name.split('.')[0].upper()] = os.path.join(out_path_dir, file_name)
+            path = os.path.join(out_path_dir, file_name)
+            df_.to_csv(path, index=False)
+            self.datasets_filenames[_name(file_name)] = path
 
     def convert_data_with_pca(self, data, k_dim=3):
-        pca = PCA(n_components=k_dim)
-        data_tuples_embds = pca.fit_transform(data)
-        return data_tuples_embds
-    
+        data = np.asarray(data, dtype=np.float64)
+        k_dim = min(k_dim, data.shape[0], data.shape[1])
+        return PCA(n_components=k_dim).fit_transform(data)
+
     def convert_img_data_to_vectors(self, data):
-        out_dict = {}
-        pipe = pipeline(task="image-feature-extraction", model_name="google/vit-base-patch16-224", pool=True, device='cuda', use_fast=True)
+        """ViT (google/vit-base-patch16-224) pooled embeddings. ``data`` is a dict keyed by image paths or the
+        name of a chunk .csv file (inside ``datasets_path``) with a ``file_path`` column."""
+        from transformers import pipeline
+        pipe = pipeline(task='image-feature-extraction', model='google/vit-base-patch16-224',
+                        device=0 if torch.cuda.is_available() else -1)
         if isinstance(data, dict):
             filenames = list(data.keys())
         elif isinstance(data, str):
             df = pd.read_csv(os.path.join(self.datasets_path, data))
             filenames = df['file_path'].tolist()
-            
-            
-        outputs = pipe(filenames)
-        for embd, file_path in zip(outputs, filenames):
-            out_dict[file_path] = np.asarray(embd[0], dtype=np.float64)
-        
-        return out_dict
+        else:
+            raise TypeError('data must be a dict keyed by image paths or a chunk file name')
+        outputs = pipe(filenames, pool=True)
+        return {path: np.asarray(embd, dtype=np.float64).reshape(-1) for embd, path in zip(outputs, filenames)}
 
     def split_by_cluster(self, chunk_size, data_tuples_embds):
-        num_of_clusters = np.int_(np.ceil(data_tuples_embds.shape[0] / chunk_size))
-        kmeans = KMeans(n_clusters=num_of_clusters, random_state=42)
-        initial_labels = kmeans.fit_predict(data_tuples_embds)
+        """KMeans into ceil(N/l) clusters; clusters larger than l are re-clustered; singleton chunks are merged
+        into the closest chunk (by centroid) that still has room."""
+        num_of_clusters = max(1, int(np.ceil(data_tuples_embds.shape[0] / chunk_size)))
+        initial_labels = KMeans(n_clusters=num_of_clusters, random_state=42, n_init=10).fit_predict(data_tuples_embds)
         chunks = {}
         cluster_id = 0
         for label in np.unique(initial_labels):
             indices = np.where(initial_labels == label)[0]
-            
-            cluster_data = data_tuples_embds[indices]
             if len(indices) <= chunk_size:
-               chunks[cluster_id] = indices
-               cluster_id += 1 
-            else:
-                num_of_subclusters = np.int_(np.ceil(len(indices) / chunk_size))
-                if num_of_clusters <= 1:
-                    num_of_clusters = 2
-                sub_kmeans = KMeans(n_clusters=num_of_subclusters, random_state=label)
-                sub_labels = sub_kmeans.fit_predict(cluster_data)
-                for sub_label in np.unique(sub_labels):
-                    sub_indices = indices[sub_labels == sub_label]
-                    chunks[cluster_id] = sub_indices
-                    cluster_id += 1
+                chunks[cluster_id] = indices
+                cluster_id += 1
+                continue
+            num_of_subclusters = max(2, int(np.ceil(len(indices) / chunk_size)))
+            sub_labels = KMeans(n_clusters=num_of_subclusters, random_state=int(label),
+                                n_init=10).fit_predict(data_tuples_embds[indices])
+            for sub_label in np.unique(sub_labels):
+                chunks[cluster_id] = indices[sub_labels == sub_label]
+                cluster_id += 1
 
-        singletons = [cid for cid, idxs in chunks.items() if len(idxs) == 1]
-        for singleton_cid in singletons:
+        for singleton_cid in [cid for cid, idxs in chunks.items() if len(idxs) == 1]:
+            # A singleton may already have received another singleton: then it is no longer a singleton.
+            if singleton_cid not in chunks or len(chunks[singleton_cid]) != 1:
+                continue
             singleton_idx = chunks[singleton_cid][0]
             singleton_vec = data_tuples_embds[singleton_idx].reshape(1, -1)
-
-            candidate_clusters = {cid: idxs for cid, idxs in chunks.items() if cid != singleton_cid}
-            centroids = np.array([
-                data_tuples_embds[idxs].mean(axis=0) for idxs in candidate_clusters.values()
-            ])
-
-            closest_ids, _ = pairwise_distances_argmin_min(singleton_vec, centroids)
-            closest_order = np.argsort(np.linalg.norm(centroids - singleton_vec, axis=1))
-
-            merged = False
-            for order in closest_order:
-                target_cid = list(candidate_clusters.keys())[order]
+            candidates = [cid for cid in chunks if cid != singleton_cid]
+            if not candidates:
+                break
+            centroids = np.array([data_tuples_embds[chunks[cid]].mean(axis=0) for cid in candidates])
+            for order in np.argsort(np.linalg.norm(centroids - singleton_vec, axis=1)):
+                target_cid = candidates[order]
                 if len(chunks[target_cid]) < chunk_size:
                     chunks[target_cid] = np.append(chunks[target_cid], singleton_idx)
-                    merged = True
+                    del chunks[singleton_cid]
                     break
-
-            if merged:
-                del chunks[singleton_cid]
-        
-        return chunks
+        return {new_id: idxs for new_id, idxs in enumerate(chunks.values())}
 
     def split_by_tree(self, chunk_size, data_tuples_embds):
+        """Greedy KD-tree chunking: each unassigned tuple takes its l nearest unassigned neighbours."""
         chunks_idx = {}
-        idxs_ = [i for i in range(data_tuples_embds.shape[0])]
-        data_tuples_embds_tmp = data_tuples_embds
+        remaining = list(range(data_tuples_embds.shape[0]))
+        assigned = np.zeros(data_tuples_embds.shape[0], dtype=bool)
         chunk_id = 0
         for i in range(data_tuples_embds.shape[0]):
-            flag = True
-            for idxs in chunks_idx.values():
-                if i in idxs:
-                    flag = False
-
-            if flag:
-                tree = KDTree(data_tuples_embds_tmp, leaf_size=6)
-                query_tuple = data_tuples_embds[i, :].reshape(-1, data_tuples_embds[i, :].shape[0])
-                if chunk_size <= len(idxs_):
-                    dist, indxs = tree.query(query_tuple, k=chunk_size)
-                else:
-                    chunks_idx[chunk_id] = idxs_
-                    return chunks_idx
-                
-                chunks_idx[chunk_id] = [idxs_[i] for i in indxs[0]]
-                data_tuples_embds_tmp = np.delete(data_tuples_embds_tmp, indxs[0], axis=0)
-                idxs_ = [j for i, j in enumerate(idxs_) if i not in indxs[0]]
-
-                chunk_id+=1
-
+            if assigned[i]:
+                continue
+            if len(remaining) <= chunk_size:
+                chunks_idx[chunk_id] = list(remaining)
+                return chunks_idx
+            tree = KDTree(data_tuples_embds[remaining], leaf_size=6)
+            _, positions = tree.query(data_tuples_embds[i].reshape(1, -1), k=chunk_size)
+            members = [remaining[p] for p in positions[0]]
+            chunks_idx[chunk_id] = members
+            assigned[members] = True
+            member_set = set(members)
+            remaining = [j for j in remaining if j not in member_set]
+            chunk_id += 1
         return chunks_idx
 
     def update_img_fullpath(self, df):
-        head_path, tail = os.path.split(self.datasets_path)
-        for index, row in df.iterrows():
-            df.at[index, 'file_path'] = os.path.normpath(os.path.join(head_path, row['file_path']))
-
+        head_path = os.path.dirname(self.datasets_path)
+        df['file_path'] = [os.path.normpath(os.path.join(head_path, p)) for p in df['file_path']]
         return df
-    
-    def calculate_num_of_classes(self, df, class_label="class"):
-        class_labels = df.loc[:, df.columns.str.startswith(class_label)]
-        class_unique = class_labels.drop_duplicates()[class_label].tolist()
-        self.num_of_classes = len(class_unique)
 
+    def calculate_num_of_classes(self, df, class_label=None):
+        self.num_of_classes = infer_num_classes(df[self._label_columns(df, class_label)])
 
-    def labels_to_idx(self, df, class_label="class"):
-        class_labels = df.loc[:, df.columns.str.startswith(class_label)]
-        
-        class_unique = class_labels.drop_duplicates()[class_label].tolist()
+    def labels_to_idx(self, df, class_label=None):
+        label_col = self._label_columns(df, class_label)[0]
+        class_unique = df[label_col].drop_duplicates().tolist()
         self.label_to_idx = {label: i for i, label in enumerate(class_unique)}
         self.idx_to_label = {i: label for label, i in self.label_to_idx.items()}
         self.num_of_classes = len(class_unique)
 
-    def split_data(self, chunk_size, split_by='random', save_it=False, use_img=False, convert_labels=False):
-        if os.path.exists(self.datasets_path):
-            out_dict = {}
-            if use_img:
-                df_img_info = pd.read_csv(self.datasets_path, index_col=False)
-                df_img_info = self.update_img_fullpath(df=df_img_info)
-                file_name = self.datasets_path.split('/')[-1].split('.')[0].upper()
-                self.calculate_num_of_classes(df=df_img_info)
-                if convert_labels:
-                    self.labels_to_idx(df=df_img_info)
-                    df_img_info['class'] = df_img_info['class'].map(self.label_to_idx)
-                X_embds_ret=None
-                if split_by == 'random':
-                    chunk_size = int(np.ceil(len(df_img_info)/chunk_size))
-                    df_img_info = shuffle(df_img_info)
-                    df_chunks = np.array_split(df_img_info, chunk_size)
-                elif split_by.lower() == 'tree':
-                    img_data = {row['file_path']: cv2.imread(row['file_path']) for index, row in df_img_info.iterrows()}
-                    X_embds = self.convert_img_data_to_vectors(data=img_data)
-                    X_embds = [embds for path_, embds in X_embds.items()]
-                    X_embds = np.asarray(X_embds, dtype=np.float64)
-                    chunk_idxs = self.split_by_tree(data_tuples_embds=X_embds, chunk_size=chunk_size)
-                    df_chunks = [df_img_info.iloc[idxs] for idxs in chunk_idxs.values()]
-                    X_embds_ret = [X_embds[idxs] for idxs in chunk_idxs.values()]
-                elif split_by.lower() == 'cluster':
-                    img_data = {row['file_path']: cv2.imread(row['file_path']) for index, row in df_img_info.iterrows()}
-                    X_embds = self.convert_img_data_to_vectors(data=img_data)
-                    X_embds = [embds for path_, embds in X_embds.items()]
-                    X_embds = np.asarray(X_embds, dtype=np.float64)
-                    chunk_idxs = self.split_by_cluster(chunk_size=chunk_size, data_tuples_embds=X_embds)
-                    df_chunks = [df_img_info.iloc[idxs] for idxs in chunk_idxs.values()]
-                    X_embds_ret = [X_embds[idxs] for idxs in chunk_idxs.values()]
+    def _chunk_dataframe(self, df, chunk_size, split_by, embeddings=None):
+        """Return (list of chunk DataFrames, list of per-chunk embeddings or None)."""
+        split_by = split_by.lower()
+        if split_by == 'random':
+            num_chunks = max(1, int(np.ceil(len(df) / chunk_size)))
+            df = shuffle(df)
+            return [df.iloc[idx] for idx in np.array_split(np.arange(len(df)), num_chunks)], None
+        if split_by in ('date', 'month'):
+            dates = pd.to_datetime(df['Date'], utc=False, errors='coerce')
+            keys = dates.dt.date if split_by == 'date' else dates.dt.to_period('M')
+            return [group.drop(columns=['Date']) for _, group in df.groupby(keys)], None
+        if split_by in ('tree', 'cluster'):
+            if embeddings is None:
+                embeddings = np.asarray(df, dtype=np.float64)
+                if split_by == 'tree':
+                    embeddings = self.convert_data_with_pca(data=embeddings)
+            splitter = self.split_by_tree if split_by == 'tree' else self.split_by_cluster
+            chunk_idxs = splitter(chunk_size=chunk_size, data_tuples_embds=embeddings)
+            return ([df.iloc[list(idxs)] for idxs in chunk_idxs.values()],
+                    [embeddings[list(idxs)] for idxs in chunk_idxs.values()])
+        raise ValueError(f"Unknown split_by {split_by!r}: use 'random', 'cluster', 'tree', 'date' or 'month'")
 
-                file_dict = {f'{file_name}_{i}.csv': df_ for i, df_ in enumerate(df_chunks)}
-                if save_it:
-                    self.save_data_chunks(file_dict=file_dict, filename=f'{file_name}_{chunk_size}')
-                out_dict[file_name] = file_dict
-                return out_dict, X_embds_ret
-            else:
-                files = glob.glob(self.datasets_path + "/*.csv")
-                out_dict = {}
-                X_embds_ret=None
-                for file in files:
-                    df_file = pd.read_csv(file, index_col=False)
-                    self.calculate_num_of_classes(df=df_file)
-                    file_name = file.split('/')[-1].split('.')[0].upper()
-                    X_embds_ret=None
-                    df_file = df_file.fillna(-99)
-                    if split_by == 'random':
-                        chunk_size = int(np.ceil(len(df_file)/chunk_size))
-                        df_file = shuffle(df_file)
-                        df_chunks = np.array_split(df_file, chunk_size)
-                    elif split_by == 'date':
-                        try:
-                            pd.to_datetime(df_file['Date'], utc=False)
-                            df_chunks = [group.drop(columns=['Date']) for date, group in df_file.groupby('Date')]
-                        except Exception as ex:
-                            pd.to_datetime(df_file['Date'], utc=False, format="mixed")
-                            df_chunks = [group.drop(columns=['Date']) for date, group in df_file.groupby('Date')]
-                    elif split_by == 'month':
-                        pd.to_datetime(df_file['Date'], utc=False, format="mixed")
-                        df_chunks = [group.drop(columns=['Date']) for date, group in df_file.groupby(pd.to_datetime(df_file['Date'],format='mixed').dt.month)]
-                    elif split_by.lower() == 'tree':
-                        X_embds = self.convert_data_with_pca(data=df_file)
-                        chunk_idxs = self.split_by_tree(data_tuples_embds=X_embds, chunk_size=chunk_size)
-                        df_chunks = [df_file.iloc[idxs] for idxs in chunk_idxs.values()]
-                        X_embds_ret = [X_embds[idxs] for idxs in chunk_idxs.values()]
-                    elif split_by.lower() == 'cluster':
-                        df_file_np = np.asarray(df_file, dtype=np.float64)
-                        chunk_idxs = self.split_by_cluster(chunk_size=chunk_size, data_tuples_embds=df_file_np)
-                        df_chunks = [df_file.iloc[list(idxs)] for idxs in chunk_idxs.values()]
-                    
-                    file_dict = {f'{file_name}_{i}.csv': df_ for i, df_ in enumerate(df_chunks)}
-                    if save_it:
-                        self.save_data_chunks(file_dict=file_dict, filename=f'{file_name}_{chunk_size}')
-                    out_dict[file_name] = file_dict
-                return out_dict, X_embds_ret
+    def split_data(self, chunk_size, split_by='random', save_it=False, use_img=False, convert_labels=False):
+        """Split the data into chunks of (at most) ``chunk_size`` tuples.
+
+        * tabular: ``datasets_path`` is a directory of .csv files, each one is split separately;
+        * images: ``datasets_path`` is a .csv file with a ``file_path`` column (relative to the .csv folder).
+        Returns ({dataset_name: {chunk_file_name: DataFrame}}, per-chunk embeddings or None).
+        """
+        if not os.path.exists(self.datasets_path):
+            raise FileNotFoundError(f'{self.datasets_path} does not exist')
+        out_dict = {}
+        X_embds_ret = None
+        if use_img:
+            df_info = self.update_img_fullpath(df=pd.read_csv(self.datasets_path, index_col=False))
+            label_col = self._label_columns(df_info)[0]
+            if convert_labels:
+                self.labels_to_idx(df=df_info)
+                df_info[label_col] = df_info[label_col].map(self.label_to_idx)
+            self.calculate_num_of_classes(df=df_info)
+            embeddings = None
+            if split_by.lower() in ('tree', 'cluster'):
+                vectors = self.convert_img_data_to_vectors(data={p: None for p in df_info['file_path']})
+                embeddings = np.asarray([vectors[p] for p in df_info['file_path']], dtype=np.float64)
+            df_chunks, X_embds_ret = self._chunk_dataframe(df_info, chunk_size, split_by, embeddings)
+            datasets = {_name(self.datasets_path): df_chunks}
         else:
-            AssertionError('Error on reading file, did not exists')
+            datasets = {}
+            for file in self._csv_files():
+                df_file = pd.read_csv(file, index_col=False).fillna(-99)
+                label_col = self._label_columns(df_file)[0]
+                if convert_labels:
+                    self.labels_to_idx(df=df_file)
+                    df_file[label_col] = df_file[label_col].map(self.label_to_idx)
+                self.calculate_num_of_classes(df=df_file)
+                df_chunks, X_embds_ret = self._chunk_dataframe(df_file, chunk_size, split_by)
+                datasets[_name(file)] = df_chunks
+
+        for file_name, df_chunks in datasets.items():
+            file_dict = {f'{file_name}_{i}.csv': df_ for i, df_ in enumerate(df_chunks)}
+            if save_it:
+                self.save_data_chunks(file_dict=file_dict, filename=f'{file_name}_{chunk_size}')
+            out_dict[file_name] = file_dict
+        return out_dict, X_embds_ret
 
     def read_data_split_chunk(self, chunk_size, save_it=False):
-        if os.path.exists(self.datasets_path):
-            filename = self.datasets_path.split('/')[-1].split('.')[0].upper()
-            df = pd.read_csv(self.datasets_path)
-            dict_df = {f'{filename}_{c}': df.iloc[i:i+chunk_size] for c, i in enumerate(range(0, df.shape[0],chunk_size))}
-            if save_it:
-                self.save_data_chunks(data_chunks=dict_df)
-            return dict_df
-        else:
-            print('error on reading file, did not exists')
-            
+        """Split a single .csv file into consecutive chunks of ``chunk_size`` rows."""
+        if not os.path.isfile(self.datasets_path):
+            raise FileNotFoundError(f'{self.datasets_path} does not exist')
+        filename = _name(self.datasets_path)
+        df = pd.read_csv(self.datasets_path)
+        dict_df = {f'{filename}_{c}.csv': df.iloc[i:i + chunk_size]
+                   for c, i in enumerate(range(0, df.shape[0], chunk_size))}
+        if save_it:
+            self.save_data_chunks(file_dict=dict_df, filename=f'{filename}_{chunk_size}')
+        return dict_df
 
-    def save_output(self, method_name='C_DaSh', ):
-        if method_name == 'C_DaSh':
-            file_name = os.path.join(self.outpath, f'C_DaSh.pickle')
-        else:
-            file_name = os.path.join(self.outpath, f'ds.pickle')
-        with open(os.path.join(file_name), 'wb') as handle:
-            
-                pkl.dump(self.values_ds_c_Dash_run, handle, protocol=pkl.HIGHEST_PROTOCOL)
+    _VALUE_ATTRS = {'C_DaSh': 'values_ds_c_Dash_run', 'TMC': 'values_ds_tmc_run', 'G_Shapley': 'values_g_shapley_run',
+                    'MC': 'mc_ds', 'Vanilla': 'vanilia_ds', 'LOO': 'loo_values'}
+
+    def save_output(self, method_name='C_DaSh'):
+        attr = self._VALUE_ATTRS[method_name]
+        with open(os.path.join(self.outpath, f'{method_name}.pickle'), 'wb') as handle:
+            pkl.dump(getattr(self, attr), handle, protocol=pkl.HIGHEST_PROTOCOL)
 
     def load_values(self, filepath, method_name='C_DaSh'):
         with open(filepath, 'rb') as handle:
-            if method_name == 'C_DaSh':
-                b = pkl.load(handle)
-                self.values_ds_c_Dash_run = b
+            values = pkl.load(handle)
+        setattr(self, self._VALUE_ATTRS[method_name], values)
+        return values
 
-    def get_score(self, X, y, use_img=False, use_NN=False, lr=0.0001, max_epochs=1, batch_size=1, val_frac=0.1):
-         
-        self.model = create_model(model_type=self.model_type,problem=self.problem, max_epochs=max_epochs, 
-                                  batch_size=batch_size, lr=lr, val_frac=val_frac, hidden_layer_size=self.hidden_layers, 
-                                  use_img=use_img, use_NN=use_NN, num_classes=self.num_of_classes)
-        if use_img:
-            self.model.fit(X, y.values.ravel(), X_val=None, y_val=False, use_val=False)
-            X_torch = transform_to_torch(X).to(self.model.device)
-            y_pred = self.model.predict(X_torch)   
-        elif use_NN:
-            self.model.fit(X, y.values.ravel(), X_val=None, y_val=False, use_val=False)
-            X_torch = transform_to_torch(X).to(self.model.device)
-            y_pred = self.model.predict(X_torch)            
+    def get_score(self, X, y, use_img=False, use_NN=False, lr=0.0001, max_epochs=1, batch_size=1, val_frac=0.1,
+                  X_eval=None, y_eval=None):
+        """Train a fresh model on (X, y) and return the metric on (X_eval, y_eval) (default: on (X, y))."""
+        if X_eval is None:
+            X_eval, y_eval = X, y
+        y_np = to_numpy(y).ravel()
+        use_torch = self._is_torch() and (use_NN or use_img)
+        if not use_torch and self.problem == 'classification' and len(np.unique(y_np)) == 1:
+            # scikit-learn classifiers cannot be fitted on a single class: predict that class
+            return get_metric(metric=self.metric, y_pred=np.full(len(X_eval), y_np[0]), y=y_eval)
+        self.model = create_model(model_type=self.model_type, problem=self.problem, max_epochs=max_epochs,
+                                  batch_size=batch_size, lr=lr, val_frac=val_frac,
+                                  hidden_layer_size=self.hidden_layers, use_img=use_img, use_NN=use_torch,
+                                  num_classes=self.num_of_classes)
+        if use_torch:
+            self.model.fit(X, y, use_val=False, epochs=max_epochs, batch_size=batch_size, metric=self.metric)
+            y_pred = self.model.predict_labels(X_eval)
         else:
-            self.model.fit(X, y.values.ravel())
-            y_pred = self.model.predict(X)
-        
-        if use_img or use_NN:
-            y_pred = y_pred.detach().cpu().numpy()
-            if self.problem == "classification":
-                if len(y_pred.shape) == 2:
-                    y_pred = np.argmax(y_pred ,axis=1)
-                else:
-                    y_pred = np.argmax(y_pred.reshape(1, -1), axis=1)
-                
-        return get_metric(metric=self.metric, y_pred=y_pred, y=y.values.ravel())
+            self.model.fit(to_numpy(X), y_np)
+            y_pred = self.model.predict(to_numpy(X_eval))
+        return get_metric(metric=self.metric, y_pred=y_pred, y=y_eval)
 
-    def vanilla_Data_Shapley(self):
+    def _fit_utility(self, X, y, X_val, y_val, use_img=False, lr=0.001):
+        return self.get_score(X=X, y=y, use_img=use_img, use_NN=False, lr=lr, max_epochs=100, batch_size=32,
+                              X_eval=X_val, y_eval=y_val)
+
+    # exact / Monte-Carlo Data Shapley
+    def _utility_fn(self, train, keys, val_X, val_y, empty_score):
+        cache = {}
+
+        def utility(ids):
+            ids = frozenset(ids)
+            if not ids:
+                return empty_score
+            if ids not in cache:
+                X, y = self._union(train, keys, ids)
+                cache[ids] = self._fit_utility(X, y, val_X, val_y)
+            return cache[ids]
+        return utility
+
+    def vanilla_Data_Shapley(self, val_frac=0.1):
+        """Exact Data Shapley over chunks (Eq. 1): sum over Z of |Z|!(n-|Z|-1)!/n! * (M(Z+{i}) - M(Z)).
+        Exponential in the number of chunks: only for small n."""
         data_dict = self.read_data()
-
-        n = len(data_dict)
-
-        shapley_values = np.zeros(n)
+        keys = list(data_dict.keys())
+        n = len(keys)
+        if n > 15:
+            print(f'Warning: exact Data Shapley over {n} chunks needs {2 ** n} model trainings')
+        train, val_X, val_y = self._split_train_val(data_dict, val_frac)
+        utility = self._utility_fn(train, keys, val_X, val_y,
+                                   self._empty_score(concat_parts([d['Y'] for d in train.values()]), val_y))
         start_time = datetime.now()
+        shapley_values = np.zeros(n)
         for i in tqdm(range(n)):
-            total_contribution = 0
-
-            for subset_size in range(n):
-                subsets = list(itertools.combinations(set(range(n)) - {i}, subset_size))
-
-                for subset in subsets:
-                    if len(subset) > 0:
-                        subset_with_i = set(subset) | {i}
-
-                        X = [data_['X'] for j, data_ in enumerate(list(data_dict.values())) if j in subset]
-                        y = [data_['Y'] for j, data_ in enumerate(list(data_dict.values())) if j in subset]
-
-                        X_with_i = [data_['X'] for j, data_ in enumerate(list(data_dict.values())) if j in subset_with_i]
-                        y_with_i = [data_['Y'] for j, data_ in enumerate(list(data_dict.values())) if j in subset_with_i]
-
-                        X = pd.concat(X, axis=0)
-                        y = pd.concat(y, axis=0)
-                        X_with_i = pd.concat(X_with_i, axis=0)
-                        y_with_i = pd.concat(y_with_i, axis=0)
-
-                        value = self.itter_Data_Shapley(X=X, y=y,
-                                                        X_with_i=X_with_i, y_with_i=y_with_i,
-                                                        n=n, subset=subset)
-
-                        total_contribution += value
-            shapley_values[i] = total_contribution
-
-        Shap_values_dict = {key: shapley_values[i] for i, key in enumerate(data_dict.keys())}
-        self.vanilia_ds = Shap_values_dict
-        end_time = datetime.now()
-        print('Duration: {}'.format(end_time - start_time))
-        return Shap_values_dict
-
+            others = [j for j in range(n) if j != i]
+            for size in range(n):
+                weight = 1.0 / (n * math.comb(n - 1, size))
+                for subset in itertools.combinations(others, size):
+                    shapley_values[i] += weight * self._gain(utility(set(subset) | {i}), utility(subset))
+        self.vanilia_ds = {key: shapley_values[i] for i, key in enumerate(keys)}
+        print('Duration: {}'.format(datetime.now() - start_time))
+        return self.vanilia_ds
 
     def itter_Data_Shapley(self, X, y, X_with_i, y_with_i, n, subset):
-        perf_without_i = self.get_score(X=X, y=y, use_img=False, use_NN=False, lr=0.0001, max_epochs=1, batch_size=1, val_frac=0.1)
+        """Weighted marginal contribution of one chunk to ``subset`` with the C-DaSh weight C/(n|Z|) (Eq. 2)."""
+        perf_without_i = self.get_score(X=X, y=y)
+        perf_with_i = self.get_score(X=X_with_i, y=y_with_i)
+        return self.C / (n * max(len(subset), 1)) * self._gain(perf_with_i, perf_without_i)
 
-        perf_with_i = self.get_score(X=X_with_i, y=y_with_i, use_img=False, use_NN=False, lr=0.0001, max_epochs=1, batch_size=1, val_frac=0.1)
-
-        weight = self.C / (n * (len(subset) + 1))
-        value = weight * (perf_with_i - perf_without_i)
-        return value
-
-    def monte_carlo_Data_Shap(self, MC_samples=100):
+    def monte_carlo_Data_Shap(self, MC_samples=100, val_frac=0.1):
+        """Monte-Carlo Data Shapley over chunks: |Z| ~ U{0..n-1}, Z ~ U(subsets of that size); this samples Z
+        with exactly the Shapley weights, so the mean marginal contribution is an unbiased estimate of Eq. 1."""
         data_dict = self.read_data()
-
-        n = len(data_dict)
-
-
+        keys = list(data_dict.keys())
+        n = len(keys)
+        train, val_X, val_y = self._split_train_val(data_dict, val_frac)
+        utility = self._utility_fn(train, keys, val_X, val_y,
+                                   self._empty_score(concat_parts([d['Y'] for d in train.values()]), val_y))
         start_time = datetime.now()
-        
-        shapley_values = np.zeros(n)        
-
+        shapley_values = np.zeros(n)
         for i in tqdm(range(n)):
-            total_contribution = 0
+            others = [j for j in range(n) if j != i]
+            contributions = []
             for _ in range(MC_samples):
-                subset = set(random.sample(range(n), random.randint(0, n - 1)))
+                subset = set(random.sample(others, random.randint(0, n - 1)))
+                contributions.append(self._gain(utility(subset | {i}), utility(subset)))
+            shapley_values[i] = np.mean(contributions)
+        self.mc_ds = {key: shapley_values[i] for i, key in enumerate(keys)}
+        print('Duration: {}'.format(datetime.now() - start_time))
+        return self.mc_ds
 
-                if i in subset or len(subset) == 0:
-                    continue
-
-                subset_with_i = subset | {i}
-                X = [data_['X'] for j, data_ in enumerate(list(data_dict.values())) if j in subset]
-                y = [data_['Y'] for j, data_ in enumerate(list(data_dict.values())) if j in subset]
-
-                X_with_i = [data_['X'] for j, data_ in enumerate(list(data_dict.values())) if j in subset_with_i]
-                y_with_i = [data_['Y'] for j, data_ in enumerate(list(data_dict.values())) if j in subset_with_i]
-
-                X = pd.concat(X, axis=0)
-                y = pd.concat(y, axis=0)
-                X_with_i = pd.concat(X_with_i, axis=0)
-                y_with_i = pd.concat(y_with_i, axis=0)
-
-                value = self.itter_Data_Shapley(X=X, y=y,
-                                                X_with_i=X_with_i, y_with_i=y_with_i,
-                                                n=n, subset=subset)
-
-                total_contribution += value
-            shapley_values[i] = total_contribution
-
-        Shap_values_dict = {key: shapley_values[i] for i, key in enumerate(data_dict.keys())}
-        self.mc_ds = Shap_values_dict
-        end_time = datetime.now()
-        print('Duration: {}'.format(end_time - start_time))
-        return Shap_values_dict
-
-
-    def init_score(self, metric, data_dict):
-        if metric.lower() == 'accuracy':
-            y = [data_['Y'] for data_ in list(data_dict.values())]
-            y = pd.concat(y, axis=0)
-            y = y.to_numpy().ravel()
-            hist = np.bincount(y).astype(float)/len(y)
-            return np.max(hist)
-
-    def _tol_mean_score(self, data_dict):
-        scores = []
-        X = [data_['X'] for data_ in list(data_dict.values())]
-        y = [data_['Y'] for data_ in list(data_dict.values())]
-
-        model = create_model(self.model_type, self.hidden_layers, num_classes=self.num_of_classes)
-        X_concat = pd.concat(X, axis=0)
-        y_concat = pd.concat(y, axis=0)
-        model.fit(X=X_concat, y=y_concat.values.ravel())
-
-        for _ in range(100):
-            bag_idxs = np.random.choice(len(X), len(y))
-            x_bag_idxs = [data_['X'] for j, data_ in enumerate(list(data_dict.values())) if j in bag_idxs]
-            y_bag_idxs = [data_['Y'] for j, data_ in enumerate(list(data_dict.values())) if j in bag_idxs]
-            x_bag_idxs = pd.concat(x_bag_idxs, axis=0)
-            y_bag_idxs = pd.concat(y_bag_idxs, axis=0)
-            y_pred = model.predict(X=x_bag_idxs)
-
-            scores.append(get_metric(metric=self.metric, y_pred=y_pred, y=y_bag_idxs))
-        self.tol = np.std(scores)
-        self.mean_score = np.mean(scores)
-    
-    def execute_per_dataset(self, split_data=False, chunk_size=200, k=50, split_by='random', use_hilbert_kernel=False, method_name='C-DaSh', err=0.9,th=0.5, smart_selection=True, show_subsets=False, use_img=False, use_perm=True, ret_embeds=False, convert_label=False):
+    # C-DaSh
+    def execute_per_dataset(self, split_data=False, chunk_size=200, k=50, split_by='random', use_hilbert_kernel=False,
+                            method_name='C-DaSh', err=0.9, th=0.5, smart_selection=True, show_subsets=False,
+                            use_img=False, use_perm=True, ret_embeds=False, convert_label=False, lr=0.001,
+                            val_frac=0.1, max_iter=50):
+        """Run C-DaSh on every dataset. With ``split_data`` the data are first split into chunks of
+        ``chunk_size`` tuples using ``split_by``; otherwise ``datasets_path`` already holds one .csv per chunk."""
+        kwargs = dict(err=err, total_subset=k, use_gradient=True, lr=lr, th=th, smart_selection=smart_selection,
+                      val_frac=val_frac, show_subsets=show_subsets, use_img=use_img,
+                      use_hilbert_kernel=use_hilbert_kernel, use_perm=use_perm, max_iter=max_iter)
+        selected_subsets = []
         if split_data:
-            data, X_embed = self.split_data(chunk_size=chunk_size, split_by=split_by, save_it=True, use_img=use_img, convert_labels=convert_label)
-            out_avg = {}
-            out_shapley_values = {}
-            selected_subsets = []
+            data, X_embed = self.split_data(chunk_size=chunk_size, split_by=split_by, save_it=True, use_img=use_img,
+                                            convert_labels=convert_label)
+            out_avg, out_shapley_values = {}, {}
             for file_name, df_dict in data.items():
-                df_dict_prepared = self.prepare_chunks(df_dict=df_dict, use_img=use_img, class_label="class")
+                df_dict_prepared = self.prepare_chunks(df_dict=df_dict, use_img=use_img)
+                result = self.chunked_Data_Shapley(data_dict=df_dict_prepared, df_dict=df_dict, X_embeds=X_embed,
+                                                   **kwargs)
                 if show_subsets:
-                    Shap_values_dict, subsets_ = self.chunked_Data_Shapley(data_dict=df_dict_prepared, df_dict=df_dict, err=0.9, total_subset=k, use_gradient=True, chunk_size=None, th=th, smart_selection=smart_selection, show_subsets=show_subsets, use_img=use_img, use_hilbert_kernel=use_hilbert_kernel, X_embeds=X_embed, use_perm=use_perm)
+                    result, subsets_ = result
                     selected_subsets += subsets_
-                else:
-                    Shap_values_dict = self.chunked_Data_Shapley(data_dict=df_dict_prepared, df_dict=df_dict, err=0.9, total_subset=k, use_gradient=True, chunk_size=None, th=th, smart_selection=smart_selection, show_subsets=show_subsets, use_img=use_img, use_hilbert_kernel=use_hilbert_kernel, X_embeds=X_embed, use_perm=use_perm)
-                dataset_avg = np.mean(list(Shap_values_dict.values()))
-                out_avg[file_name] = dataset_avg
-                out_shapley_values[file_name] = Shap_values_dict
+                out_avg[file_name] = np.mean(list(result.values()))
+                out_shapley_values[file_name] = result
             if show_subsets:
-                print(f'Selected subsets : ')
-                print(selected_subsets)
+                print('Selected subsets :', selected_subsets)
             if ret_embeds:
                 return out_shapley_values, out_avg, X_embed
             return out_shapley_values, out_avg
+
+        print('Start C-DaSh run on a dataset already divided in chunks')
+        data_dict = self.read_img_data() if use_img else self.read_data()
+        result = self.chunked_Data_Shapley(data_dict=data_dict, X_embeds=None, **kwargs)
+        if show_subsets:
+            result, selected_subsets = result
+            print('Selected subsets :', selected_subsets)
+        dataset_avg = np.mean(list(result.values()))
+        if ret_embeds:
+            return result, dataset_avg, None
+        return result, dataset_avg
+
+    def _order_by_hilbert(self, data_dict, df_dict, use_img, X_embeds, hilbert_bits=10, dim=2):
+        """Sort chunks along a Hilbert curve over their mean embedding (PCA to ``dim`` dimensions, fitted on all
+        the data so that every chunk is projected on the same basis)."""
+        from hilbertcurve.hilbertcurve import HilbertCurve
+        names = list(data_dict.keys())
+        if use_img:
+            if X_embeds is None:
+                X_embeds = []
+                for filename in df_dict.keys():
+                    embeds = self.convert_img_data_to_vectors(data=filename)
+                    X_embeds.append(np.asarray(list(embeds.values())))
+            chunk_vectors = [np.asarray(arr, dtype=np.float64) for arr in X_embeds]
         else:
-            print('Start C-DaSh Run on pre-divided dataset in chunk')
-            if use_img:
-                data_dict = self.read_img_data()
-            else:
-                data_dict = self.read_data()
-            selected_subsets = []
-            if show_subsets:
-                Shap_values_dict, subsets_ = self.chunked_Data_Shapley(data_dict=data_dict, err=0.9, total_subset=k, use_gradient=True, chunk_size=None, th=th, smart_selection=smart_selection, show_subsets=show_subsets, use_img=use_img, use_hilbert_kernel=use_hilbert_kernel, X_embeds=None, use_perm=use_perm)
-                selected_subsets += subsets_
-            else:
-                Shap_values_dict = self.chunked_Data_Shapley(data_dict=data_dict, err=0.9, total_subset=k, use_gradient=True, chunk_size=None, th=th, smart_selection=smart_selection, show_subsets=show_subsets,  use_img=use_img, use_hilbert_kernel=use_hilbert_kernel, X_embeds=None, use_perm=use_perm)
-            if show_subsets:
-                print(f'Selected subsets : ')
-                print(selected_subsets)
-            dataset_avg = np.mean(list(Shap_values_dict.values()))
-            if ret_embeds:
-                return out_shapley_values, out_avg, X_embed
-            return Shap_values_dict, dataset_avg
+            chunk_vectors = [np.asarray(pd.concat([d['X'], d['Y']], axis=1), dtype=np.float64)
+                             for d in data_dict.values()]
+        all_rows = np.concatenate(chunk_vectors, axis=0)
+        dim = min(dim, all_rows.shape[0], all_rows.shape[1])
+        pca = PCA(n_components=dim).fit(all_rows)
+        means = np.vstack([pca.transform(arr).mean(axis=0) for arr in chunk_vectors])
+        scaled_positions = scale_to_grid(means, hilbert_bits)
+        if dim == 1:
+            hilbert_indices = scaled_positions[:, 0]
+        else:
+            curve = HilbertCurve(hilbert_bits, dim)
+            hilbert_indices = [curve.distance_from_point(coord.tolist()) for coord in scaled_positions]
+        order = np.argsort(hilbert_indices, kind='stable')
+        return {names[i]: data_dict[names[i]] for i in order}
 
-    def subset_selection(self, data_dict, data_X, data_y, subsets, lr, total_subset, th,  metrics, show_subsets=False, use_img=False, val_frac=0.1, use_gradient=True):
-        data_flags = {key: True for key in data_dict.keys()}
-        data_count = {key: 0 for key in data_dict.keys()}
+    def _order_by_sampling_rate(self, data_dict, use_img, lr, val_frac, SR):
+        """Sort chunks by the score of a model trained on a random ``SR`` fraction of each chunk (best first)."""
+        scores = {}
+        for key, values in data_dict.items():
+            m = values['X'].shape[0]
+            idx = random.sample(range(m), max(1, int(np.ceil(m * SR))))
+            scores[key] = self.get_score(X=_take(values['X'], idx), y=_take(values['Y'], idx), use_img=use_img,
+                                         use_NN=True, lr=lr, max_epochs=100, batch_size=1, val_frac=val_frac)
+        ordered = sorted(scores, key=lambda key: scores[key], reverse=not is_lower_better(self.metric))
+        return {key: data_dict[key] for key in ordered}
 
-        data_dict_keys_lst = list(data_dict.keys())
+    def _sample_subset(self, j, n, counts, cap):
+        """Random non-empty subset for position j, drawn from the first j+2 chunks of the (permuted) order;
+        chunks already used ``cap`` times are excluded (Algorithm 2, 25% rule)."""
+        prefix = range(min(j + 2, n))
+        if cap is None:
+            candidates = list(prefix)
+        else:
+            candidates = [c for c in prefix if counts[c] < cap] or [c for c in range(n) if counts[c] < cap] \
+                         or list(range(n))
+        return set(random.sample(candidates, random.randint(1, len(candidates))))
 
-        allowed_perc = np.ceil(total_subset * 0.25)
-        priority_counter = 2
-        for idx in range(len(subsets)):
-            flag = True
-
-            for chunk_id in subsets[idx]:
-                if data_count[data_dict_keys_lst[chunk_id]] > allowed_perc:
-                    flag = False
-
-            while metrics[idx] < th and flag:
-
-                new_subset = list(set(random.sample(range(idx+2), random.randint(0, idx+2))))
-                while len(new_subset) == 0:
-                    new_subset = list(set(random.sample(range(idx+2), random.randint(0, idx+2))))
-
-                for j, chunk_id in enumerate(new_subset):
-                    while data_count[data_dict_keys_lst[chunk_id]] > allowed_perc:
-                        new_subset[j] = random.randint(0, idx+priority_counter)
-                        chunk_id = new_subset[j]
-
-                new_subset = set(new_subset)
-                subsets[idx] = new_subset
-                X = [data_['X'] for j, data_ in enumerate(list(data_dict.values())) if j in new_subset]
-                y = [data_['Y'] for j, data_ in enumerate(list(data_dict.values())) if j in new_subset]
-                
-                if use_gradient:
-                    if all(isinstance(item, pd.DataFrame) for item in X):
-                        X = pd.concat(X, axis=0)
-                        y = pd.concat(y, axis=0)
-                    elif all(isinstance(item, np.ndarray) for item in X):
-                        X = np.concatenate(X, axis=0)
-                        y = np.concatenate(y, axis=0)
-                    
-                    data_X[idx] = X
-                    data_y[idx] = y
-
-                    if len(X) * val_frac < 2:
-                        val_fracs = np.arange(0.01, val_frac, 0.01, dtype=np.float64)
-                        for frac in val_fracs:
-                            if len(X) * val_frac > 2:
-                                val_frac = frac
-                    
-                    model = create_model(model_type=self.model_type, 
-                                 problem=self.problem,
-                                 max_epochs=1,
-                                 batch_size=1, 
-                                 lr=lr, 
-                                 val_frac=0.1, hidden_layer_size=self.hidden_layers, use_img=use_img, 
-                                 use_NN=True,
-                                 num_classes=self.num_of_classes)
-                    model.fit(X=data_X, y=data_y, X_val=None, y_val=None, data_dict=None, batch_size=1, epochs=1, metric=self.metric)
-                    new_metric = model.history['metrics'][idx] 
-                else:
-                    new_metric = self.get_score(X=X, y=y, use_img=use_img, use_NN=False, lr=lr, max_epochs=100, batch_size=1, val_frac=0.1)
-                
-                if new_metric > metrics[idx]:
-                    subsets[idx] = new_subset
-                    metrics[idx] = new_metric
-            for chunk_id in subsets[idx]:
-                data_count[data_dict_keys_lst[chunk_id]] += 1
-                if data_count[data_dict_keys_lst[chunk_id]] > allowed_perc:
-                    data_flags[data_dict_keys_lst[chunk_id]] = False
-                    priority_counter += 1
-                    if priority_counter >= len(data_count):
-                        priority_counter = len(data_count) - 1
-            
+    def subset_selection(self, subsets, metrics, utility, n, th, counts, cap, max_tries=20):
+        """Algorithm 2, steps 8-15: while the model of subset Z_j performs worse than ``th``, re-draw Z_j
+        (respecting the 25% rule). Keeps the best subset found, with at most ``max_tries`` re-draws per subset."""
+        for j in range(len(subsets)):
+            tries = 0
+            while not self._meets_threshold(metrics[j], th) and tries < max_tries:
+                tries += 1
+                for c in subsets[j]:
+                    counts[c] -= 1
+                candidate = self._sample_subset(j, n, counts, cap)
+                candidate_metric = utility(candidate)
+                if self._is_better(candidate_metric, metrics[j]):
+                    subsets[j], metrics[j] = candidate, candidate_metric
+                for c in subsets[j]:
+                    counts[c] += 1
         return subsets, metrics
-    
-    
-    def chunked_Data_Shapley(self, data_dict=None, df_dict=None, err=0.9, total_subset=50, use_gradient=False, lr=0.001, chunk_size=None, th=0.6, smart_selection=True, val_frac=0.1, show_subsets=False, use_img=False, use_hilbert_kernel=False, use_perm=True, SR=0.1, X_embeds=None):
-        sr_shapley = True
-        
-        if data_dict is None:
-            if use_img:
-                data_dict = self.read_img_data()
-            else:
-                data_dict = self.read_data()
-        elif not isinstance(data_dict, dict):
-            data_dict = self.read_data()
 
-        if chunk_size is not None:
-            dataset_chunks = self.read_data_split_chunk(chunk_size=chunk_size)
+    def chunked_Data_Shapley(self, data_dict=None, df_dict=None, err=0.9, total_subset=50, use_gradient=True,
+                             lr=0.001, chunk_size=None, th=0.5, smart_selection=True, val_frac=0.1,
+                             show_subsets=False, use_img=False, use_hilbert_kernel=False, use_perm=True, SR=0.1,
+                             X_embeds=None, max_iter=50, max_selection_tries=20, warm_start=True):
+        """C-DaSh (Algorithm 1).
+
+        value(ch_i) = sum_{Z in S, i not in Z} C / (n |Z|) * (M(w(Z + {ch_i})) - M(w(Z)))          (Eq. 2)
+        w(Z) = w - lr * grad L(w, Z)  (one SGD step from the checkpoint w)                            (Eq. 3)
+
+        Both terms of a marginal contribution are computed from the *same* checkpoint w. Each truncation round
+        draws a new random w_0 and (``warm_start``) runs one single-step SGD pass over the chunks to obtain w.
+        M is measured on a fixed validation set (``val_frac`` of every chunk). The value returned is Eq. 2
+        averaged over the truncation rounds, which stop when ``calculate_error`` < ``err`` (or ``max_iter``).
+        """
+        if data_dict is None or not isinstance(data_dict, dict):
+            if chunk_size is not None:
+                df_dict = self.read_data_split_chunk(chunk_size=chunk_size)
+                data_dict = self.prepare_chunks(df_dict=df_dict, use_img=use_img)
+            else:
+                data_dict = self.read_img_data() if use_img else self.read_data()
+        self._set_num_classes(concat_parts([d['Y'] for d in data_dict.values()]))
 
         n = len(data_dict)
-        if n <=1:
-            Shap_values_dict = {key: 0 for i, key in enumerate(data_dict.keys())}
-            self.values_ds_c_Dash_run = Shap_values_dict
-            return Shap_values_dict
-        if n < total_subset:
-            print(f'Change subset size to the length of the chunks to {n/2}, because cannot be the chunk size k > n')
-            total_subset = int(n/2)
+        if n <= 1:
+            self.values_ds_c_Dash_run = {key: 0.0 for key in data_dict}
+            return (self.values_ds_c_Dash_run, []) if show_subsets else self.values_ds_c_Dash_run
+        if total_subset > n - 1:
+            new_k = max(1, n // 2)
+            print(f'k={total_subset} subsets need at least k+1 chunks but there are {n}: using k={new_k}')
+            total_subset = new_k
+        use_gradient = use_gradient and self._is_torch()
 
-        if use_hilbert_kernel and use_perm:
+        if use_perm and use_hilbert_kernel:
             print('Start Hilbert permutation')
-
-            hilbert_bits = 10
-            dim = 2
-            priorities = np.random.rand(n)
-
-            pca = PCA(n_components=dim) 
-
-            # data_dim = {name: pca.fit_transform(data_.flatten()) for name, data_ in data_dict.items()}
-            if use_img:
-                if X_embeds is None:
-                    data_dim = []
-                    for filename, chunk in df_dict.items():
-                        embeds = self.convert_img_data_to_vectors(data=filename)
-                        data_dim.append(np.mean(list(embeds.values()), axis=0))
-                    data_dim = np.asarray(data_dim)
-                    dim = data_dim[0].shape[0]
-                else:
-                    dim = X_embeds[0].shape[1]
-                    
-                    data_dim = []
-                    for arr in X_embeds:
-                        data_dim.append(np.mean(arr, axis=0))
-            else:
-                data_dim = [pd.concat([data_['X'], data_['Y']], axis=1).to_numpy() for name, data_ in data_dict.items()]
-                
-                data_dim = [np.mean(pca.fit_transform(arr), axis=0) for arr in data_dim]
-            data_names = [name for name, data_ in data_dict.items()]
-            data_dim = np.vstack(data_dim)
-
-            
-            scaled_positions = scale_to_grid(data_dim, hilbert_bits)
-
-            hilbert_curve = HilbertCurve(hilbert_bits, dim)
-            
-            hilbert_indices = np.array([hilbert_curve.distance_from_point(coord.tolist()) for coord in scaled_positions])
-
-            objects = list(zip(data_names, data_dim, priorities, hilbert_indices))
-
-            sorted_chunked = sorted(objects, key=lambda x: x[3], reverse=False)
-            data_dict_tmp = {name: data_dict[name] for name, dim, priority, hilbert_index in sorted_chunked}
-            data_dict = data_dict_tmp
-            print('Finish Hilbert Permutation')
+            data_dict = self._order_by_hilbert(data_dict, df_dict, use_img, X_embeds)
         elif use_perm:
             print('Start SR permutation')
-            scores_tmp = {key: 0 for key, values in data_dict.items()}
-            for key, values in data_dict.items():
-                random_indices = random.sample(range(values['X'].shape[0]), np.ceil(values['X'].shape[0]*SR).astype(np.int_))
-                
-                if isinstance(values['X'], pd.DataFrame):
-                    X_ = values['X'].iloc[random_indices]
-                else:
-                    X_ = values['X'][random_indices]
-                
-                if isinstance( values['Y'], pd.DataFrame):
-                    y_ =  values['Y'].iloc[random_indices]
-                else:
-                    y_ =  values['Y'][random_indices]
+            data_dict = self._order_by_sampling_rate(data_dict, use_img, lr, val_frac, SR)
+        keys = list(data_dict.keys())
 
-                score_ = self.get_score(X=X_, y=y_, use_img=use_img, use_NN=True, lr=lr, max_epochs=100, batch_size=1, val_frac=val_frac) 
-                scores_tmp[key] = score_
-            scores_tmp = dict(sorted(scores_tmp.items(), key=lambda item: item[1], reverse=True))
-            data_dict_tmp = {key: data_dict[key] for key, value in scores_tmp.items()}
-            data_dict = data_dict_tmp
-            print('Finish Permutation')
-
-        mems_ds = np.zeros((n, total_subset))
-
-        metrics = []
-        itter_count = 0
-        while sr_shapley:
-            subsets = [set(random.sample(range(i), random.randint(0, i))) for i in range(2, total_subset+2)]
-            print(f'Itteration {itter_count+1}')
-            
+        train, val_X, val_y = self._split_train_val(data_dict, val_frac)
+        cap = max(1, int(np.floor(0.25 * total_subset))) if smart_selection else None
+        mem = np.zeros((0, n))
+        subset_names = []
+        for itter_count in range(max_iter):
+            print(f'Iteration {itter_count + 1}')
             if use_gradient:
-                data_X = []
-                data_y = []
-            for idx, subset in enumerate(tqdm(subsets)):
-                while len(subset) == 0:
-                    subset = set(random.sample(range(idx+2), random.randint(0, idx+2)))
-                    subsets[idx] = subset
-                    
-                X = [data_['X'] for j, data_ in enumerate(list(data_dict.values())) if j in subset]
-                y = [data_['Y'] for j, data_ in enumerate(list(data_dict.values())) if j in subset]
-                if all(isinstance(item, pd.DataFrame) for item in X):
-                    X = pd.concat(X, axis=0)
-                    y = pd.concat(y, axis=0)
-                elif all(isinstance(item, np.ndarray) for item in X):
-                    X = np.concatenate(X, axis=0)
-                    y = np.concatenate(y, axis=0)
+                model = self._new_model(lr=lr, use_img=use_img)
+                model.build(train[keys[0]]['X'])
+                if warm_start:
+                    for idx in np.random.permutation(n):
+                        model.sgd_step(train[keys[idx]]['X'], train[keys[idx]]['Y'])
+                checkpoint = model.get_state()
 
-                if use_gradient:
-                    data_X.append(X)
-                    data_y.append(y)
-                    metrics.append(0)
-                else:
-                    metrics.append(self.get_score(X=X_, y=y_, use_img=use_img, use_NN=False, lr=lr, max_epochs=100, batch_size=1, val_frac=0.1))
-            if use_gradient:
-                model = create_model(model_type=self.model_type, 
-                                         problem=self.problem,
-                                         max_epochs=1,
-                                         batch_size=1, 
-                                         lr=lr, 
-                                         val_frac=0.1, hidden_layer_size=self.hidden_layers, use_img=use_img, 
-                                         use_NN=True,
-                                         num_classes=self.num_of_classes)
-                model.fit(X=data_X, y=data_y, X_val=None, y_val=None, data_dict=None, batch_size=1, epochs=1, metric=self.metric)
+                def utility(ids):
+                    model.set_state(checkpoint)
+                    X, y = self._union(train, keys, ids)
+                    model.sgd_step(X, y)
+                    return model.score(val_X, val_y, self.metric)
+            else:
+                def utility(ids):
+                    X, y = self._union(train, keys, ids)
+                    return self._fit_utility(X, y, val_X, val_y, use_img=use_img, lr=lr)
 
-                for i, index in enumerate(model.history['idxs']):
-                    metrics[index] = model.history['metrics'][i]                
-            
-            # Check the performance of each subset and apply optimised subset selection
+            counts = np.zeros(n, dtype=int)
+            subsets = []
+            for j in range(total_subset):
+                subset = self._sample_subset(j, n, counts, cap)
+                for c in subset:
+                    counts[c] += 1
+                subsets.append(subset)
+            metrics = [utility(subset) for subset in tqdm(subsets)]
             if smart_selection:
-                subsets, metrics = self.subset_selection(data_dict=data_dict, data_X=data_X, data_y=data_y, subsets=subsets, lr=lr, total_subset=total_subset, th=th,  metrics=metrics, show_subsets=show_subsets, use_img=use_img, val_frac=val_frac)
-
+                subsets, metrics = self.subset_selection(subsets, metrics, utility, n, th, counts, cap,
+                                                         max_tries=max_selection_tries)
             if show_subsets:
-                subset_names = []
-                for subset in subsets:
-                    for k, data_name in enumerate(list(data_dict.keys())):
-                        if k in subset:
-                            subset_names.append(data_name)
-                
-            marginal_contrib = np.zeros((n, total_subset))
+                subset_names.append([[keys[c] for c in sorted(subset)] for subset in subsets])
 
-            model = create_model(model_type=self.model_type, 
-                                         problem=self.problem,
-                                         max_epochs=1,
-                                         batch_size=1, 
-                                         lr=lr, 
-                                         val_frac=0.1, hidden_layer_size=self.hidden_layers, use_img=use_img, 
-                                         use_NN=True,
-                                         num_classes=self.num_of_classes)
+            marginal_contrib = np.zeros((total_subset, n))
             for i in tqdm(range(n)):
                 for j, subset in enumerate(subsets):
-                    if i in subset or len(subset) == 0:
-                        # If subset length equal with zero or i in subset we continue to the next one
+                    if i in subset:
                         continue
-                    # Find the score for the subset with chunk with index i
-                    subset_with_i = subset | {i}
-                    X = [data_['X'] for k, data_ in enumerate(list(data_dict.values())) if k in subset_with_i]
-                    y = [data_['Y'] for k, data_ in enumerate(list(data_dict.values())) if k in subset_with_i]
-                    if all(isinstance(item, pd.DataFrame) for item in X):
-                        X = pd.concat(X, axis=0)
-                        y = pd.concat(y, axis=0)
-                    elif all(isinstance(item, np.ndarray) for item in X):
-                        X = np.concatenate(X, axis=0)
-                        y = np.concatenate(y, axis=0)
-                    if use_gradient:
-                        model.fit(X=X, y=y, X_val=None, y_val=None, data_dict=None, batch_size=1, epochs=1, metric=self.metric)
-                        perf_with_i = model.history['metrics'][-1]
-                    else:
-                        perf_with_i = self.get_score(X=X_, y=y_, use_img=use_img, use_NN=False, lr=lr, max_epochs=100, batch_size=1, val_frac=0.1)
+                    weight = self.C / (n * len(subset))
+                    marginal_contrib[j, i] = weight * self._gain(utility(subset | {i}), metrics[j])
+            mem = np.concatenate([mem, marginal_contrib])
 
-                    # For each data tuple find the Shapley value among all the available subsets
-                    weight = self.C / (n * (len(subset) + 1))
-                    value = weight * (perf_with_i - metrics[j])
-                    marginal_contrib[i, j] = value
-            
-            if itter_count == 0:
-                mems_ds = marginal_contrib
-            else:
-                mems_ds = np.concatenate([mems_ds, marginal_contrib]) 
-            
-            print(f'Trancation error at iteration {itter_count} : {calculate_error(mems_ds)}')
-            if calculate_error(mems_ds) < err:
+            error = calculate_error(mem)
+            print(f'Truncation error at iteration {itter_count + 1} : {error}')
+            if error < err:
                 break
-            itter_count += 1
-
-        print(f'Final Trancation error : {calculate_error(mems_ds)}')
-        Shap_values_dict = {key: np.mean(mems_ds[i]) for i, key in enumerate(data_dict.keys())}
-        self.values_ds_c_Dash_run = Shap_values_dict
-        
-        if show_subsets:
-            return Shap_values_dict, subset_names
         else:
-            return Shap_values_dict
+            print(f'Reached max_iter={max_iter} before the truncation error went below {err}')
 
+        rounds = len(mem) / total_subset
+        values = mem.sum(axis=0) / rounds
+        self.values_ds_c_Dash_run = {key: float(values[i]) for i, key in enumerate(keys)}
+        if show_subsets:
+            return self.values_ds_c_Dash_run, subset_names
+        return self.values_ds_c_Dash_run
 
-    def TMC(self, err, tolerance=0.01, MC_iter=100):
-        tmc = True
+    # baselines (Ghorbani & Zou, 2019)
+    def init_score(self, metric, data_dict):
+        """Score of the trivial predictor (majority class / mean) on all the data."""
+        y = concat_parts([d['Y'] for d in data_dict.values()])
+        return self._empty_score(y, y)
+
+    def _tol_mean_score(self, train, keys, val_X, val_y, bootstrap=100):
+        """Mean and std of the full-data model score over bootstrap samples of the validation set."""
+        X, y = self._union(train, keys, range(len(keys)))
+        y_np = to_numpy(y).ravel()
+        model = create_model(model_type=self.model_type, problem=self.problem, max_epochs=100, batch_size=32,
+                             lr=0.001, val_frac=0.1, hidden_layer_size=self.hidden_layers, use_NN=False,
+                             num_classes=self.num_of_classes)
+        model.fit(to_numpy(X), y_np)
+        val_X_np, val_y_np = to_numpy(val_X), to_numpy(val_y).ravel()
+        scores = []
+        for _ in range(bootstrap):
+            bag_idxs = np.random.choice(len(val_y_np), len(val_y_np))
+            scores.append(get_metric(metric=self.metric, y_pred=model.predict(val_X_np[bag_idxs]),
+                                     y=val_y_np[bag_idxs]))
+        self.tol = np.std(scores)
+        self.mean_score = np.mean(scores)
+
+    def TMC(self, err=0.9, tolerance=0.01, MC_iter=100, val_frac=0.1, max_rounds=20):
+        """Truncated Monte-Carlo Shapley over chunks."""
         data_dict = self.read_data()
-
-        n = len(data_dict)
-
+        keys = list(data_dict.keys())
+        n = len(keys)
+        train, val_X, val_y = self._split_train_val(data_dict, val_frac)
+        empty_score = self._empty_score(concat_parts([d['Y'] for d in train.values()]), val_y)
+        utility = self._utility_fn(train, keys, val_X, val_y, empty_score)
+        self._tol_mean_score(train, keys, val_X, val_y)
         mem_tmc = np.zeros((0, n))
-        idxs_tmc = np.zeros((0, n), int)
-        random_score = self.init_score(self.metric, data_dict=data_dict)
-        vals_tmc = 0
-        while tmc:
+        for _ in range(max_rounds):
             if calculate_error(mem_tmc) < err:
                 break
-            else:
-                try:
-                    self.mean_score
-                except:
-                    self._tol_mean_score(data_dict=data_dict)
-                for iteration in tqdm(range(MC_iter)):
-                    idxs = np.random.permutation(n)
-                    marginal_contribs = np.zeros(n)
-                    truncation_counter = 0
-                    new_score = random_score
-                    X_batch = []
-                    y_batch = []
-                    for i, idx in enumerate(idxs):
-                        old_score = new_score
-                        X_idx = [data_['X'] for j, data_ in enumerate(list(data_dict.values())) if idx == j]
-                        y_idx = [data_['Y'] for j, data_ in enumerate(list(data_dict.values())) if idx == j]
-                        X_batch += X_idx
-                        y_batch += y_idx
+            for _ in tqdm(range(MC_iter)):
+                idxs = np.random.permutation(n)
+                marginal_contribs = np.zeros(n)
+                truncation_counter = 0
+                new_score = empty_score
+                for pos, idx in enumerate(idxs):
+                    old_score = new_score
+                    new_score = utility(idxs[:pos + 1])
+                    marginal_contribs[idx] = self._gain(new_score, old_score)
+                    if np.abs(new_score - self.mean_score) <= tolerance * np.abs(self.mean_score):
+                        truncation_counter += 1
+                        if truncation_counter > 5:
+                            break
+                    else:
+                        truncation_counter = 0
+                mem_tmc = np.concatenate([mem_tmc, marginal_contribs.reshape(1, -1)])
+        values = mem_tmc.mean(axis=0)
+        self.values_ds_tmc_run = {key: float(values[i]) for i, key in enumerate(keys)}
+        return self.values_ds_tmc_run
 
-                        X = pd.concat(X_batch, axis=0)
-                        y = pd.concat(y_batch, axis=0)
-
-                        new_score = self.get_score(X=X, y=y, use_img=False, use_NN=False, lr=0.1, max_epochs=100, batch_size=1, val_frac=0.1)
-                        marginal_contribs[idx] = (new_score - old_score)/n
-                        distance_to_full_score = np.abs(new_score - self.mean_score)
-                        
-                        if distance_to_full_score <= tolerance * self.mean_score:
-                            truncation_counter += 1
-                            if truncation_counter > 5:
-                                break
-                        else:
-                            truncation_counter = 0
-                    
-                    mem_tmc = np.concatenate([mem_tmc, np.reshape(marginal_contribs, (1,-1))])
-                    idxs_tmc = np.concatenate([idxs_tmc, np.reshape(idxs, (1,-1))])
-                    print(mem_tmc.shape)
-                vals_tmc = np.mean(mem_tmc, 0)
-        Shap_values_dict = {key: np.mean(mem_tmc[i]) for i, key in enumerate(data_dict.keys())}
-        self.values_ds_tmc_run = Shap_values_dict
-        return Shap_values_dict
-        
-    def g_shapley(self, err, Itter=100, lr=0.001, use_img=False):
-        g_shapley = True
-
-        data_dict = self.read_data()
-
-        n = len(data_dict)
-
+    def g_shapley(self, err=0.9, Itter=100, lr=0.001, use_img=False, val_frac=0.1, max_rounds=20):
+        """G-Shapley over chunks: for a random permutation of the chunks, a fresh model takes one SGD step per
+        chunk; the marginal contribution of a chunk is the change of the validation metric after its step."""
+        if not self._is_torch():
+            raise ValueError("g_shapley needs a gradient-trained model: use model_type='MLP_Class'")
+        data_dict = self.read_img_data() if use_img else self.read_data()
+        keys = list(data_dict.keys())
+        n = len(keys)
+        train, val_X, val_y = self._split_train_val(data_dict, val_frac)
         mem_g = np.zeros((0, n))
-        idxs_g = np.zeros((0, n), int)
-        
-        while g_shapley:
-            print(calculate_error(mem_g))
+        for _ in range(max_rounds):
             if calculate_error(mem_g) < err:
                 break
-            else:
-                pass
-            model = create_model(model_type=self.model_type, 
-                                 problem=self.problem,
-                                         max_epochs=1,
-                                         batch_size=1, 
-                                         lr=lr, 
-                                         val_frac=0.1, hidden_layer_size=self.hidden_layers, use_img=use_img, 
-                                         use_NN=True,
-                                         num_classes=self.num_of_classes)
-            for i in tqdm(range(Itter)):
-                marginal_contribs = np.zeros(len(data_dict.keys()))
-                X = [data_['X'] for data_ in data_dict.values()]
-                y = [data_['Y'] for data_ in data_dict.values()]
-                model.fit(X=X, y=y, X_val=None, y_val=None, data_dict=data_dict, batch_size=1, epochs=1, metric=self.metric)
+            for _ in tqdm(range(Itter)):
+                model = self._new_model(lr=lr, use_img=use_img)
+                model.build(train[keys[0]]['X'])
+                previous = model.score(val_X, val_y, self.metric)
+                marginal_contribs = np.zeros(n)
+                for idx in np.random.permutation(n):
+                    model.sgd_step(train[keys[idx]]['X'], train[keys[idx]]['Y'])
+                    current = model.score(val_X, val_y, self.metric)
+                    marginal_contribs[idx] = self._gain(current, previous)
+                    previous = current
+                mem_g = np.concatenate([mem_g, marginal_contribs.reshape(1, -1)])
+            print(f'G-Shapley error: {calculate_error(mem_g)}')
+        values = mem_g.mean(axis=0)
+        self.values_g_shapley_run = {key: float(values[i]) for i, key in enumerate(keys)}
+        return self.values_g_shapley_run
 
-                val_result = model.history['metrics']
 
-                marginal_contribs[1:] += val_result[1:]
-                marginal_contribs[1:] -= val_result[:-1]
-                individual_contribs = np.zeros(n)
-                for i, index in enumerate(model.history['idxs']):
-                    individual_contribs[index] += marginal_contribs[i]
-                    individual_contribs[index] /= n
-                mem_g = np.concatenate([mem_g, np.reshape(individual_contribs, (1,-1))])
-                idxs_g = np.concatenate([idxs_g, np.reshape(model.history['idxs'], (1,-1))])
-        Shap_values_dict = {key: np.mean(mem_g[i]) for i, key in enumerate(data_dict.keys())}
-        self.values_g_shapley_run = Shap_values_dict
-        print(calculate_error(mem_g))
-        return Shap_values_dict
+def main():
+    parser = argparse.ArgumentParser(description='C-DaSh: Chunked Data Shapley')
+    parser.add_argument('--data', required=True, help='directory of .csv files (tabular) or image .csv file')
+    parser.add_argument('--out', required=True, help='output directory')
+    parser.add_argument('--method', default='C_DaSh', choices=['C_DaSh', 'TMC', 'G_Shapley', 'MC', 'Vanilla'])
+    parser.add_argument('--split', action='store_true', help='split the data into chunks first')
+    parser.add_argument('--split_by', default='random', choices=['random', 'cluster', 'tree', 'date', 'month'])
+    parser.add_argument('--chunk_size', type=int, default=250)
+    parser.add_argument('--k', type=int, default=50, help='number of subsets')
+    parser.add_argument('--th', type=float, default=0.5, help='subset-selection threshold')
+    parser.add_argument('--err', type=float, default=0.9, help='truncation-error tolerance')
+    parser.add_argument('--lr', type=float, default=0.001)
+    parser.add_argument('--metric', default='Accuracy')
+    parser.add_argument('--problem', default='classification', choices=['classification', 'regression'])
+    parser.add_argument('--model_type', default='MLP_Class')
+    parser.add_argument('--hidden_layers', type=int, nargs='+', default=[32, 32])
+    parser.add_argument('--hilbert', action='store_true', help='order chunks along a Hilbert curve')
+    parser.add_argument('--no_perm', action='store_true', help='do not reorder the chunks')
+    parser.add_argument('--img', action='store_true', help='image data')
+    parser.add_argument('--seed', type=int, default=None)
+    args = parser.parse_args()
 
-# DS = Data_Shapley_Dataset(datasets_path='/opt/dlami/nvme/Results/Image_Data/CIFAR10/cifar.csv',
-#                           outpath='/home/ubuntu/Projects/Data_Shapley_Datasets/Output/results/cifar_dataset', 
-#                           model_type='MLP_Class',
-#                           problem='classification',
-#                           metric='Accuracy',
-#                           hidden_layers=[1024, 1024, 1024])
-# Shap_values_dict_1000, dataset_avg_1000 = DS.execute_per_dataset(split_data=True, chunk_size=256, use_img=True, th=0.05, k=50, split_by='cluster', use_hilbert_kernel=False)
-# Shap_values_dict_1000, dataset_avg_1000 = DS.execute_per_dataset(split_data=True, chunk_size=256, use_img=True, th=0.05, split_by='random', use_hilbert_kernel=True)
-# DS.execute_per_dataset()
-# import time
-# start_time = time.time()
-# DS.single_run_DS(err=0.9, use_gradient=True)
-# print(f'Execution time : {time.time()-start_time}')
+    ds = Data_Shapley_Dataset(datasets_path=args.data, outpath=args.out, metric=args.metric, problem=args.problem,
+                              model_type=args.model_type, hidden_layers=args.hidden_layers, seed=args.seed)
+    if args.method == 'C_DaSh':
+        values, avg = ds.execute_per_dataset(split_data=args.split, chunk_size=args.chunk_size, k=args.k,
+                                             split_by=args.split_by, use_hilbert_kernel=args.hilbert, err=args.err,
+                                             th=args.th, use_img=args.img, use_perm=not args.no_perm, lr=args.lr)
+        print('Average chunk value:', avg)
+    elif args.method == 'TMC':
+        values = ds.TMC(err=args.err)
+    elif args.method == 'G_Shapley':
+        values = ds.g_shapley(err=args.err, lr=args.lr, use_img=args.img)
+    elif args.method == 'MC':
+        values = ds.monte_carlo_Data_Shap()
+    else:
+        values = ds.vanilla_Data_Shapley()
+    ds.save_output(method_name=args.method)
+    print(values)
 
-# DS.vanilla_Data_Shapley()
-# DS.monte_carlo_Data_Shap()
-# DS.TMC(err=0.9)
-# DS.g_shapley(err=0.9)
-# for i in range(50, 150, 10):
-#     DS.single_run_DS(err=0.9, use_gradient=True, total_subset=i)
 
-# DS_all_adult_cs1000 = Data_Shapley_Dataset(datasets_path='/home/ubuntu/Projects/Data_Shapley_Datasets/Data/Adult_no_split',
-#                                     outpath='/home/ubuntu/Projects/Data_Shapley_Datasets/Output/results',
-#                                     metric='Accuracy',
-#                                     problem='classification',
-#                                     model_type='MLP_Class')
-# Shap_values_dict_1000, dataset_avg_1000 = DS_all_adult_cs1000.execute_per_dataset(split_data=True, chunk_size=256, split_by='tree')
+if __name__ == '__main__':
+    main()
